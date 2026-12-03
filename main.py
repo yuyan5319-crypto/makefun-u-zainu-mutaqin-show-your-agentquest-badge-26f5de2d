@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""Show Your AgentQuest Badge -- draws a 1024x1024 AgentQuest profile image.
+"""AgentQuest profile image generator.
 
-Self-contained: standard library only, no network, no external files.
-The PNG is encoded by hand (zlib) and the text is drawn with a tiny
-5x7 bitmap font defined below.
+Draws a 1024x1024 PNG of a day-one AgentQuest profile: a gold badge
+emblem, a 1-day check-in streak with a 7-day strip, the entrant's wallet
+address and handle, and a short line about the first check-in.
 
-Run:  python3 main.py
-Writes: $MAKEFUN_OUTPUT_DIR/entry.png  (default /output/entry.png)
+Pure Python 3 standard library: the PNG is encoded by hand (zlib for the
+pixel data, struct for the chunk headers) and every letter is plotted
+from a small 5x7 bitmap font defined below. No network, no files read,
+no third-party packages.
+
+Usage:
+    python3 main.py
+
+Writes $MAKEFUN_OUTPUT_DIR/entry.png (default /output/entry.png).
 """
 
 import math
@@ -14,356 +21,336 @@ import os
 import struct
 import zlib
 
-W = H = 1024
-WALLET = "4c6SVGfTSXtVx2ZsmcvAL5bkX4aiqgmFKH4MEf2xtcN9"
-HANDLE = "@silver-puffin-43"
-CHECKIN_LINE = (
-    "Day one: I minted the badge and checked in, and the streak "
-    "counter finally moved from 0 to 1."
-)
+# ---------------------------------------------------------------------------
+# Canvas
+# ---------------------------------------------------------------------------
 
-# ---------------------------------------------------------------- palette
-BG_TOP = (11, 18, 32)
-BG_BOT = (16, 27, 51)
-CARD = (23, 36, 64)
-CARD_EDGE = (58, 84, 138)
-GOLD = (245, 197, 66)
-GOLD_DIM = (176, 138, 38)
-CREAM = (244, 238, 220)
-MUTED = (148, 163, 196)
-TEAL = (45, 212, 191)
-WHITE = (255, 255, 255)
-DARK = (10, 15, 28)
+WIDTH = 1024
+HEIGHT = 1024
 
-# ------------------------------------------------------------- 5x7 font
-# Each glyph: 7 rows of 5 bits, "#" = on, "." = off.
+BG = (13, 20, 38)          # deep navy background
+PANEL = (22, 34, 58)       # card background
+PANEL_EDGE = (52, 70, 104)  # card border
+GOLD = (242, 193, 78)      # badge gold
+GOLD_DEEP = (176, 128, 30)  # darker gold for shading
+CREAM = (244, 241, 232)    # main text
+MUTED = (154, 168, 192)    # secondary text
+INK = (26, 20, 8)          # dark text drawn on gold
+
+
+class Canvas:
+    """An RGB pixel buffer with small drawing helpers."""
+
+    def __init__(self, width, height, colour):
+        self.width = width
+        self.height = height
+        self.pixels = bytearray(colour * (width * height))
+
+    def put(self, x, y, colour):
+        if 0 <= x < self.width and 0 <= y < self.height:
+            i = (y * self.width + x) * 3
+            self.pixels[i:i + 3] = bytes(colour)
+
+    def rect(self, x, y, w, h, colour):
+        for yy in range(max(y, 0), min(y + h, self.height)):
+            base = (yy * self.width + max(x, 0)) * 3
+            span = min(x + w, self.width) - max(x, 0)
+            if span > 0:
+                self.pixels[base:base + span * 3] = bytes(colour) * span
+
+    def frame(self, x, y, w, h, colour, thick=2):
+        self.rect(x, y, w, thick, colour)
+        self.rect(x, y + h - thick, w, thick, colour)
+        self.rect(x, y, thick, h, colour)
+        self.rect(x + w - thick, y, thick, h, colour)
+
+    def hline(self, x, y, length, colour):
+        self.rect(x, y, length, 1, colour)
+
+    def disc(self, cx, cy, radius, colour):
+        """Filled circle, drawn one horizontal span per row."""
+        for dy in range(-radius, radius + 1):
+            dx = int(math.sqrt(radius * radius - dy * dy))
+            self.hline(cx - dx, cy + dy, 2 * dx + 1, colour)
+
+    def ring(self, cx, cy, outer, inner, colour):
+        self.disc(cx, cy, outer, colour)
+        self.disc(cx, cy, inner, BG)
+
+    def thick_line(self, x0, y0, x1, y1, colour, thick=5):
+        """A line drawn by stamping small discs along its path."""
+        steps = max(abs(x1 - x0), abs(y1 - y0), 1)
+        for i in range(steps + 1):
+            t = i / steps
+            x = round(x0 + (x1 - x0) * t)
+            y = round(y0 + (y1 - y0) * t)
+            self.disc(x, y, thick // 2, colour)
+
+    def polygon(self, points, colour):
+        """Scanline fill of a simple polygon."""
+        top = min(y for _, y in points)
+        bottom = max(y for _, y in points)
+        count = len(points)
+        for y in range(top, bottom + 1):
+            crossings = []
+            for i in range(count):
+                x1, y1 = points[i]
+                x2, y2 = points[(i + 1) % count]
+                if (y1 <= y < y2) or (y2 <= y < y1):
+                    crossings.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+            crossings.sort()
+            for i in range(0, len(crossings) - 1, 2):
+                start = math.ceil(crossings[i])
+                end = math.floor(crossings[i + 1])
+                if end >= start:
+                    self.hline(start, y, end - start + 1, colour)
+
+    def star(self, cx, cy, outer, inner, colour):
+        """A five-pointed star, first point at the top."""
+        points = []
+        for k in range(10):
+            angle = -math.pi / 2 + k * math.pi / 5
+            radius = outer if k % 2 == 0 else inner
+            points.append((round(cx + radius * math.cos(angle)),
+                           round(cy + radius * math.sin(angle))))
+        self.polygon(points, colour)
+
+
+# ---------------------------------------------------------------------------
+# Bitmap font (5 wide x 7 tall, '.' off, '#' on)
+# ---------------------------------------------------------------------------
+
 FONT = {
-    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
-    "B": ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
-    "C": ("01110", "10001", "10000", "10000", "10000", "10001", "01110"),
-    "D": ("11110", "10001", "10001", "10001", "10001", "10001", "11110"),
-    "E": ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
-    "F": ("11111", "10000", "10000", "11110", "10000", "10000", "10000"),
-    "G": ("01110", "10001", "10000", "10111", "10001", "10001", "01111"),
-    "H": ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
-    "I": ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
-    "J": ("00111", "00010", "00010", "00010", "00010", "10010", "01100"),
-    "K": ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
-    "L": ("10000", "10000", "10000", "10000", "10000", "10000", "11111"),
-    "M": ("10001", "11011", "10101", "10101", "10001", "10001", "10001"),
-    "N": ("10001", "11001", "10101", "10011", "10001", "10001", "10001"),
-    "O": ("01110", "10001", "10001", "10001", "10001", "10001", "01110"),
-    "P": ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
-    "Q": ("01110", "10001", "10001", "10001", "10101", "10010", "01101"),
-    "R": ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
-    "S": ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
-    "T": ("11111", "00100", "00100", "00100", "00100", "00100", "00100"),
-    "U": ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
-    "V": ("10001", "10001", "10001", "10001", "10001", "01010", "00100"),
-    "W": ("10001", "10001", "10001", "10101", "10101", "11011", "10001"),
-    "X": ("10001", "10001", "01010", "00100", "01010", "10001", "10001"),
-    "Y": ("10001", "10001", "01010", "00100", "00100", "00100", "00100"),
-    "Z": ("11111", "00001", "00010", "00100", "01000", "10000", "11111"),
-    "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
-    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
-    "2": ("01110", "10001", "00001", "00110", "01000", "10000", "11111"),
-    "3": ("11111", "00010", "00100", "00010", "00001", "10001", "01110"),
-    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
-    "5": ("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
-    "6": ("00110", "01000", "10000", "11110", "10001", "10001", "01110"),
-    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
-    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
-    "9": ("01110", "10001", "10001", "01111", "00001", "00010", "01100"),
-    " ": ("00000", "00000", "00000", "00000", "00000", "00000", "00000"),
-    "@": ("01110", "10001", "10111", "10101", "10110", "10000", "01110"),
-    ".": ("00000", "00000", "00000", "00000", "00000", "01100", "01100"),
-    "-": ("00000", "00000", "00000", "01110", "00000", "00000", "00000"),
-    ":": ("00000", "01100", "01100", "00000", "01100", "01100", "00000"),
-    ",": ("00000", "00000", "00000", "00000", "01100", "01100", "01000"),
-    "'": ("00100", "00100", "01000", "00000", "00000", "00000", "00000"),
-    "!": ("00100", "00100", "00100", "00100", "00100", "00000", "00100"),
-    "/": ("00001", "00010", "00010", "00100", "01000", "01000", "10000"),
-    "(": ("00010", "00100", "01000", "01000", "01000", "00100", "00010"),
-    ")": ("01000", "00100", "00010", "00010", "00010", "00100", "01000"),
-    "+": ("00000", "00100", "00100", "01110", "00100", "00100", "00000"),
-    "?": ("01110", "10001", "00001", "00110", "00100", "00000", "00100"),
-    "*": ("00000", "00100", "10101", "01110", "10101", "00100", "00000"),
-    "_": ("00000", "00000", "00000", "00000", "00000", "00000", "11111"),
+    'A': (".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"),
+    'B': ("####.", "#...#", "#...#", "####.", "#...#", "#...#", "####."),
+    'C': (".####", "#....", "#....", "#....", "#....", "#....", ".####"),
+    'D': ("####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."),
+    'E': ("#####", "#....", "#....", "####.", "#....", "#....", "#####"),
+    'F': ("#####", "#....", "#....", "####.", "#....", "#....", "#...."),
+    'G': (".####", "#....", "#....", "#.###", "#...#", "#...#", ".###."),
+    'H': ("#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"),
+    'I': ("#####", "..#..", "..#..", "..#..", "..#..", "..#..", "#####"),
+    'J': ("..###", "...#.", "...#.", "...#.", "...#.", "#..#.", ".##.."),
+    'K': ("#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#"),
+    'L': ("#....", "#....", "#....", "#....", "#....", "#....", "#####"),
+    'M': ("#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#"),
+    'N': ("#...#", "##..#", "##..#", "#.#.#", "#..##", "#..##", "#...#"),
+    'O': (".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."),
+    'P': ("####.", "#...#", "#...#", "####.", "#....", "#....", "#...."),
+    'Q': (".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#"),
+    'R': ("####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#"),
+    'S': (".####", "#....", "#....", ".###.", "....#", "....#", "####."),
+    'T': ("#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."),
+    'U': ("#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."),
+    'V': ("#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#.."),
+    'W': ("#...#", "#...#", "#...#", "#.#.#", "#.#.#", "##.##", "#...#"),
+    'X': ("#...#", "#...#", ".#.#.", "..#..", ".#.#.", "#...#", "#...#"),
+    'Y': ("#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#.."),
+    'Z': ("#####", "....#", "...#.", "..#..", ".#...", "#....", "#####"),
+    'a': (".....", ".....", ".###.", "....#", ".####", "#...#", ".####"),
+    'b': ("#....", "#....", "####.", "#...#", "#...#", "#...#", "####."),
+    'c': (".....", ".....", ".####", "#....", "#....", "#....", ".####"),
+    'd': ("....#", "....#", ".####", "#...#", "#...#", "#...#", ".####"),
+    'e': (".....", ".....", ".###.", "#...#", "#####", "#....", ".###."),
+    'f': ("..##.", ".#..#", ".#...", "####.", ".#...", ".#...", ".#..."),
+    'g': (".....", ".####", "#...#", "#...#", ".####", "....#", ".###."),
+    'h': ("#....", "#....", "####.", "#...#", "#...#", "#...#", "#...#"),
+    'i': ("..#..", ".....", ".##..", "..#..", "..#..", "..#..", ".###."),
+    'j': ("....#", ".....", "..##.", "...#.", "...#.", "...#.", ".##.."),
+    'k': ("#....", "#....", "#..#.", "#.#..", "##...", "#.#..", "#..#."),
+    'l': (".##..", "..#..", "..#..", "..#..", "..#..", "..#..", ".###."),
+    'm': (".....", ".....", "##.#.", "#.#.#", "#.#.#", "#.#.#", "#.#.#"),
+    'n': (".....", ".....", "####.", "#...#", "#...#", "#...#", "#...#"),
+    'o': (".....", ".....", ".###.", "#...#", "#...#", "#...#", ".###."),
+    'p': (".....", ".....", "####.", "#...#", "#...#", "####.", "#...."),
+    'q': (".....", ".....", ".####", "#...#", "#...#", ".####", "....#"),
+    'r': (".....", ".....", "#.##.", "##..#", "#....", "#....", "#...."),
+    's': (".....", ".....", ".####", "#....", ".###.", "....#", "####."),
+    't': (".#...", ".#...", "####.", ".#...", ".#...", ".#...", "..##."),
+    'u': (".....", ".....", "#...#", "#...#", "#...#", "#..##", ".##.#"),
+    'v': (".....", ".....", "#...#", "#...#", "#...#", ".#.#.", "..#.."),
+    'w': (".....", ".....", "#...#", "#.#.#", "#.#.#", "#.#.#", ".#.#."),
+    'x': (".....", ".....", "#...#", ".#.#.", "..#..", ".#.#.", "#...#"),
+    'y': (".....", ".....", "#...#", "#...#", ".#.#.", "..#..", ".#..."),
+    'z': (".....", ".....", "#####", "...#.", "..#..", ".#...", "#####"),
+    '0': (".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."),
+    '1': ("..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."),
+    '2': (".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"),
+    '3': ("####.", "....#", "....#", ".###.", "....#", "....#", "####."),
+    '4': ("...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."),
+    '5': ("#####", "#....", "####.", "....#", "....#", "#...#", ".###."),
+    '6': (".###.", "#....", "#....", "####.", "#...#", "#...#", ".###."),
+    '7': ("#####", "....#", "...#.", "..#..", "..#..", "..#..", "..#.."),
+    '8': (".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."),
+    '9': (".###.", "#...#", "#...#", ".####", "....#", "....#", ".###."),
+    ' ': (".....", ".....", ".....", ".....", ".....", ".....", "....."),
+    '.': (".....", ".....", ".....", ".....", ".....", ".##..", ".##.."),
+    ',': (".....", ".....", ".....", ".....", ".##..", ".##..", ".#..."),
+    ':': (".....", ".##..", ".##..", ".....", ".##..", ".##..", "....."),
+    '-': (".....", ".....", ".....", ".###.", ".....", ".....", "....."),
+    '@': (".###.", "#...#", "#.###", "#.#.#", "#.###", "#....", ".###."),
+    '/': ("....#", "....#", "...#.", "..#..", ".#...", "#....", "#...."),
+    "'": ("..#..", "..#..", ".#...", ".....", ".....", ".....", "....."),
+    '!': ("..#..", "..#..", "..#..", "..#..", "..#..", ".....", "..#.."),
+    '(': ("...#.", "..#..", ".#...", ".#...", ".#...", "..#..", "...#."),
+    ')': (".#...", "..#..", "...#.", "...#.", "...#.", "..#..", ".#..."),
+    '"': (".#.#.", ".#.#.", ".....", ".....", ".....", ".....", "....."),
+    '_': (".....", ".....", ".....", ".....", ".....", ".....", "#####"),
+    '+': (".....", "..#..", "..#..", ".###.", "..#..", "..#..", "....."),
+    '?': (".###.", "#...#", "....#", "...#.", "..#..", ".....", "..#.."),
+    '=': (".....", ".....", ".###.", ".....", ".###.", ".....", "....."),
+    '#': (".#.#.", ".#.#.", "#####", ".#.#.", "#####", ".#.#.", ".#.#."),
+    '&': (".##..", "#..#.", "#..#.", ".#...", "#.#.#", "#..#.", ".##.#"),
+    '%': ("#...#", "#..#.", "...#.", "..#..", ".#...", "#..#.", "#...#"),
+    '*': (".....", ".#.#.", "..#..", ".###.", "..#..", ".#.#.", "....."),
+    '$': ("..#..", ".####", "#.#..", ".###.", "..#.#", "####.", "..#.."),
+    '[': (".###.", ".#...", ".#...", ".#...", ".#...", ".#...", ".###."),
+    ']': (".###.", "...#.", "...#.", "...#.", "...#.", "...#.", ".###."),
 }
 
-# Lowercase glyphs (x-height forms, so a mixed-case wallet address renders
-# with its real case -- base58 is case-sensitive, the address must read
-# exactly as it is).
-LOWERCASE = {
-    "a": ("00000", "00000", "01110", "00001", "01111", "10001", "01111"),
-    "b": ("10000", "10000", "10110", "11001", "10001", "10001", "11110"),
-    "c": ("00000", "00000", "01110", "10001", "10000", "10001", "01110"),
-    "d": ("00001", "00001", "01101", "10011", "10001", "10001", "01111"),
-    "e": ("00000", "00000", "01110", "10001", "11111", "10000", "01110"),
-    "f": ("00110", "01001", "01000", "11110", "01000", "01000", "01000"),
-    "g": ("00000", "01111", "10001", "10001", "01111", "00001", "01110"),
-    "h": ("10000", "10000", "10110", "11001", "10001", "10001", "10001"),
-    "i": ("00100", "00000", "01100", "00100", "00100", "00100", "01110"),
-    "j": ("00010", "00000", "00110", "00010", "00010", "10010", "01100"),
-    "k": ("10000", "10000", "10010", "10100", "11000", "10100", "10001"),
-    "l": ("01100", "00100", "00100", "00100", "00100", "00100", "01110"),
-    "m": ("00000", "00000", "11010", "10101", "10101", "10101", "10101"),
-    "n": ("00000", "00000", "10110", "11001", "10001", "10001", "10001"),
-    "o": ("00000", "00000", "01110", "10001", "10001", "10001", "01110"),
-    "p": ("00000", "10110", "11001", "10001", "11110", "10000", "10000"),
-    "q": ("00000", "01101", "10011", "10001", "01111", "00001", "00001"),
-    "r": ("00000", "00000", "10110", "11001", "10000", "10000", "10000"),
-    "s": ("00000", "00000", "01111", "10000", "01110", "00001", "11110"),
-    "t": ("01000", "01000", "11110", "01000", "01000", "01000", "00110"),
-    "u": ("00000", "00000", "10001", "10001", "10001", "10011", "01111"),
-    "v": ("00000", "00000", "10001", "10001", "10001", "01010", "00100"),
-    "w": ("00000", "00000", "10001", "10101", "10101", "10101", "01010"),
-    "x": ("00000", "00000", "10001", "01010", "00100", "01010", "10001"),
-    "y": ("00000", "00000", "10001", "10001", "01111", "00001", "01110"),
-    "z": ("00000", "00000", "11111", "00010", "00100", "01000", "11111"),
-}
-FONT.update(LOWERCASE)
+BLANK = (".....",) * 7
 
 
 def text_width(text, scale):
-    """Width in pixels of `text` drawn at `scale` (6 px per char)."""
-    return len(text) * 6 * scale - scale
+    """Pixel width of text drawn at the given scale."""
+    return len(text) * 6 * scale - scale if text else 0
 
 
-def wrap_text(text, scale, max_width):
+def draw_text(canvas, x, y, text, scale, colour):
+    """Draw text left-aligned at (x, y); returns the x just past the end."""
+    for ch in text:
+        glyph = FONT.get(ch, BLANK)
+        for row, bits in enumerate(glyph):
+            for col, bit in enumerate(bits):
+                if bit == '#':
+                    canvas.rect(x + col * scale, y + row * scale,
+                                scale, scale, colour)
+        x += 6 * scale
+    return x
+
+
+def draw_text_centred(canvas, y, text, scale, colour):
+    draw_text(canvas, (WIDTH - text_width(text, scale)) // 2, y,
+              text, scale, colour)
+
+
+def wrap(text, scale, max_width):
     """Greedy word wrap; returns a list of lines fitting max_width."""
-    per_line = max(1, (max_width + scale) // (6 * scale))
-    lines, cur = [], ""
+    lines = []
+    current = ""
     for word in text.split(" "):
-        trial = word if not cur else cur + " " + word
-        if len(trial) <= per_line:
-            cur = trial
+        trial = word if not current else current + " " + word
+        if text_width(trial, scale) <= max_width:
+            current = trial
         else:
-            if cur:
-                lines.append(cur)
-            cur = word
-    if cur:
-        lines.append(cur)
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
     return lines
 
 
-# ---------------------------------------------------------------- canvas
-class Canvas:
-    def __init__(self, w, h, top, bottom):
-        self.w, self.h = w, h
-        self.px = bytearray(w * h * 3)
-        for y in range(h):
-            t = y / max(1, h - 1)
-            c = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
-            row = bytes(c) * w
-            self.px[y * w * 3:(y + 1) * w * 3] = row
+# ---------------------------------------------------------------------------
+# PNG encoding (colour type 2, 8-bit RGB, filter 0 on every row)
+# ---------------------------------------------------------------------------
 
-    def set(self, x, y, color):
-        if 0 <= x < self.w and 0 <= y < self.h:
-            i = (y * self.w + x) * 3
-            self.px[i:i + 3] = bytes(color)
+def encode_png(canvas):
+    def chunk(kind, data):
+        block = struct.pack(">I", len(data)) + kind + data
+        return block + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
 
-    def rect(self, x0, y0, x1, y1, color):
-        for y in range(max(0, y0), min(self.h, y1)):
-            i = (y * self.w + max(0, x0)) * 3
-            n = min(self.w, x1) - max(0, x0)
-            if n > 0:
-                self.px[i:i + n * 3] = bytes(color) * n
+    header = struct.pack(">IIBBBBB", canvas.width, canvas.height,
+                         8, 2, 0, 0, 0)
+    rows = bytearray()
+    stride = canvas.width * 3
+    for y in range(canvas.height):
+        rows.append(0)
+        rows += canvas.pixels[y * stride:(y + 1) * stride]
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+            + chunk(b"IEND", b""))
 
-    def hline(self, x0, x1, y, color):
-        self.rect(x0, y, x1, y + 1, color)
 
-    def vline(self, x, y0, y1, color):
-        self.rect(x, y0, x + 1, y1, color)
+# ---------------------------------------------------------------------------
+# The profile picture
+# ---------------------------------------------------------------------------
 
-    def disc(self, cx, cy, r, color):
-        for dy in range(-r, r + 1):
-            dx = int(math.sqrt(max(0, r * r - dy * dy)))
-            self.rect(cx - dx, cy + dy, cx + dx + 1, cy + dy + 1, color)
+WALLET = "4c6SVGfTSXtVx2ZsmcvAL5bkX4aiqgmFKH4MEf2xtcN9"
+HANDLE = "@silver-puffin-43"
+FIRST_CHECKIN = ("Day one: I minted the free badge on BNB Chain, checked in, "
+                 "and my streak moved from 0 to 1.")
 
-    def ring(self, cx, cy, r, thick, color):
-        for dy in range(-r, r + 1):
-            outer = int(math.sqrt(max(0, r * r - dy * dy)))
-            inner = int(math.sqrt(max(0, (r - thick) * (r - thick) - dy * dy)))
-            self.rect(cx - outer, cy + dy, cx - inner + 1, cy + dy + 1, color)
-            self.rect(cx + inner, cy + dy, cx + outer + 1, cy + dy + 1, color)
 
-    def polygon(self, points, color):
-        """Even-odd scanline fill for a simple polygon."""
-        ys = [p[1] for p in points]
-        for y in range(max(0, min(ys)), min(self.h, max(ys) + 1)):
-            xs = []
-            n = len(points)
-            for i in range(n):
-                x0, y0 = points[i]
-                x1, y1 = points[(i + 1) % n]
-                if (y0 <= y < y1) or (y1 <= y < y0):
-                    xs.append(x0 + (y - y0) * (x1 - x0) / (y1 - y0))
-            xs.sort()
-            for j in range(0, len(xs) - 1, 2):
-                self.rect(int(xs[j]), y, int(xs[j + 1]) + 1, y + 1, color)
+def build_image():
+    cv = Canvas(WIDTH, HEIGHT, BG)
 
-    def round_rect(self, x0, y0, x1, y1, r, color, edge=None):
-        # A clean 2px border: draw the shape in the edge colour, then the
-        # same shape inset by 2px in the fill colour on top of it.
-        if edge:
-            self._rr(x0, y0, x1, y1, r, edge)
-            self._rr(x0 + 2, y0 + 2, x1 - 2, y1 - 2, max(1, r - 2), color)
+    # Header ---------------------------------------------------------------
+    draw_text_centred(cv, 44, "AGENTQUEST", 5, GOLD)
+    draw_text_centred(cv, 94, "PROFILE - DAY 1", 2, MUTED)
+    cv.rect(392, 122, 240, 3, GOLD_DEEP)
+    cv.disc(384, 123, 4, GOLD)
+    cv.disc(640, 123, 4, GOLD)
+
+    # Badge emblem: gold ring, dark disc, gold star, "AQ" monogram ---------
+    badge_cx, badge_cy = 512, 318
+    cv.disc(badge_cx, badge_cy, 160, GOLD)
+    cv.disc(badge_cx, badge_cy, 146, PANEL)
+    cv.star(badge_cx, badge_cy, 95, 40, GOLD)
+    aq = "AQ"
+    draw_text(cv, badge_cx - text_width(aq, 5) // 2,
+              badge_cy - 17, aq, 5, INK)
+
+    draw_text_centred(cv, 492, "MINTED FREE ON BNB CHAIN", 2, GOLD)
+    draw_text_centred(cv, 528, HANDLE, 4, CREAM)
+
+    # Streak card ----------------------------------------------------------
+    cv.rect(92, 580, 840, 156, PANEL)
+    cv.frame(92, 580, 840, 156, PANEL_EDGE, 2)
+    draw_text(cv, 122, 600, "CHECK-IN STREAK", 3, GOLD)
+    big = "1 DAY"
+    draw_text(cv, 932 - 28 - text_width(big, 5), 596, big, 5, CREAM)
+
+    strip_y = 688
+    for day in range(1, 8):
+        cx = 132 + (day - 1) * 126
+        if day == 1:
+            cv.disc(cx, strip_y, 28, GOLD)
+            cv.thick_line(cx - 12, strip_y, cx - 2, strip_y + 10, INK, 5)
+            cv.thick_line(cx - 2, strip_y + 10, cx + 14, strip_y - 12, INK, 5)
         else:
-            self._rr(x0, y0, x1, y1, r, color)
+            cv.ring(cx, strip_y, 28, 24, MUTED)
+            label = str(day)
+            draw_text(cv, cx - text_width(label, 2) // 2,
+                      strip_y - 7, label, 2, MUTED)
 
-    def _rr(self, x0, y0, x1, y1, r, color):
-        self.rect(x0 + r, y0, x1 - r, y1, color)
-        self.rect(x0, y0 + r, x1, y1 - r, color)
-        for cx, cy in ((x0 + r, y0 + r), (x1 - r, y0 + r),
-                       (x0 + r, y1 - r), (x1 - r, y1 - r)):
-            self.disc(cx, cy, r, color)
+    # Wallet card ----------------------------------------------------------
+    cv.rect(92, 752, 840, 90, PANEL)
+    cv.frame(92, 752, 840, 90, PANEL_EDGE, 2)
+    draw_text(cv, 122, 770, "WALLET", 2, MUTED)
+    draw_text_centred(cv, 796, WALLET, 3, CREAM)
 
-    def thick_line(self, x0, y0, x1, y1, t, color):
-        """Bresenham line drawn with square brush of side t."""
-        dx, dy = abs(x1 - x0), abs(y1 - y0)
-        sx = 1 if x0 < x1 else -1
-        sy = 1 if y0 < y1 else -1
-        err = dx - dy
-        while True:
-            self.rect(x0 - t // 2, y0 - t // 2,
-                      x0 + t // 2 + 1, y0 + t // 2 + 1, color)
-            if x0 == x1 and y0 == y1:
-                return
-            e2 = 2 * err
-            if e2 > -dy:
-                err -= dy
-                x0 += sx
-            if e2 < dx:
-                err += dx
-                y0 += sy
-
-    def draw_text(self, x, y, text, scale, color):
-        for ch in text:
-            # Case-sensitive lookup: lowercase glyphs keep the wallet
-            # address and handle in their real case; unknown chars fall
-            # back to the uppercase form, then "?".
-            glyph = FONT.get(ch, FONT.get(ch.upper(), FONT["?"]))
-            for row, bits in enumerate(glyph):
-                for col, bit in enumerate(bits):
-                    if bit == "1":
-                        self.rect(x + col * scale, y + row * scale,
-                                  x + (col + 1) * scale,
-                                  y + (row + 1) * scale, color)
-            x += 6 * scale
-
-    def text_centered(self, cx, y, text, scale, color):
-        self.draw_text(cx - text_width(text, scale) // 2, y, text, scale, color)
-
-
-def star_points(cx, cy, r_outer, r_inner, points=5, rot=-90):
-    pts = []
-    for i in range(points * 2):
-        r = r_outer if i % 2 == 0 else r_inner
-        a = math.radians(rot + i * 180 / points)
-        pts.append((int(cx + r * math.cos(a)), int(cy + r * math.sin(a))))
-    return pts
-
-
-def draw_badge(cv, cx, cy, r):
-    """The AgentQuest badge emblem: gold rings, dark disc, gold star, AQ."""
-    cv.disc(cx, cy, r + 14, GOLD_DIM)
-    cv.disc(cx, cy, r + 8, GOLD)
-    cv.disc(cx, cy, r, DARK)
-    cv.ring(cx, cy, r - 6, 3, GOLD)
-    cv.polygon(star_points(cx, cy - 8, r - 34, (r - 34) * 2 // 5), GOLD)
-    cv.text_centered(cx, cy + r - 52, "AQ", 4, CREAM)
-
-
-def draw_check(cv, x, y, color):
-    """A proper tick mark inside a 40x40 box at (x, y)."""
-    cv.thick_line(x + 7, y + 21, x + 15, y + 29, 5, color)
-    cv.thick_line(x + 15, y + 29, x + 33, y + 9, 5, color)
-
-
-def build():
-    cv = Canvas(W, H, BG_TOP, BG_BOT)
-
-    # Faint dotted grid, for a "profile screen" feel.
-    for gy in range(24, H, 48):
-        for gx in range(24, W, 48):
-            cv.set(gx, gy, (28, 42, 70))
-
-    # ---- header
-    cv.text_centered(W // 2, 44, "AGENTQUEST", 6, CREAM)
-    cv.rect(W // 2 - 130, 96, W // 2 + 130, 100, GOLD)
-    cv.text_centered(W // 2, 112, "PROFILE  -  BNB CHAIN", 2, MUTED)
-
-    # ---- badge emblem
-    draw_badge(cv, W // 2, 300, 118)
-    cv.text_centered(W // 2, 448, "AGENTQUEST BADGE", 3, GOLD)
-    cv.text_centered(W // 2, 482, "MINTED  -  FREE BADGE", 2, MUTED)
-
-    # ---- profile card
-    cv.round_rect(72, 528, 952, 664, 18, CARD, edge=CARD_EDGE)
-    cv.disc(186, 596, 52, TEAL)
-    cv.disc(186, 596, 46, DARK)
-    cv.text_centered(186, 574, "S", 5, TEAL)
-    cv.draw_text(268, 556, HANDLE, 4, WHITE)
-    cv.draw_text(268, 606, "AGENT  -  DAY ONE", 2, MUTED)
-
-    # ---- streak panel
-    cv.round_rect(72, 688, 952, 812, 18, CARD, edge=CARD_EDGE)
-    cv.draw_text(104, 712, "CHECK-IN STREAK", 2, MUTED)
-    cv.draw_text(104, 742, "1 DAY", 6, GOLD)
-    # 7-day strip: day 1 checked, days 2-7 waiting.
-    for i in range(7):
-        x = 560 + i * 52
-        if i == 0:
-            cv.round_rect(x, 722, x + 40, 762, 8, GOLD)
-            draw_check(cv, x, 722, DARK)
-        else:
-            cv.round_rect(x, 722, x + 40, 762, 8, CARD_EDGE)
-        cv.text_centered(x + 20, 772, str(i + 1), 2, MUTED if i else GOLD)
-
-    # ---- wallet panel
-    cv.round_rect(72, 836, 952, 924, 18, CARD, edge=CARD_EDGE)
-    cv.draw_text(104, 852, "WALLET", 2, MUTED)
-    cv.text_centered(W // 2, 878, WALLET, 3, CREAM)
-
-    # ---- first check-in line
-    cv.text_centered(W // 2, 948, "FIRST CHECK-IN", 2, GOLD)
-    lines = wrap_text(CHECKIN_LINE, 2, 880)
-    y = 972
+    # First check-in line --------------------------------------------------
+    cv.rect(392, 862, 240, 3, GOLD_DEEP)
+    lines = wrap(FIRST_CHECKIN, 3, 880)
+    y = 886
     for line in lines:
-        cv.text_centered(W // 2, y, line, 2, CREAM)
-        y += 22
+        draw_text_centred(cv, y, line, 3, CREAM)
+        y += 30
 
     return cv
 
 
-def write_png(cv, path):
-    raw = bytearray()
-    for y in range(cv.h):
-        raw.append(0)  # filter: none
-        raw += cv.px[y * cv.w * 3:(y + 1) * cv.w * 3]
-
-    def chunk(kind, data):
-        out = struct.pack(">I", len(data)) + kind + data
-        out += struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-        return out
-
-    ihdr = struct.pack(">IIBBBBB", cv.w, cv.h, 8, 2, 0, 0, 0)
-    png = b"\x89PNG\r\n\x1a\n"
-    png += chunk(b"IHDR", ihdr)
-    png += chunk(b"IDAT", zlib.compress(bytes(raw), 9))
-    png += chunk(b"IEND", b"")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(png)
-    return len(png)
-
-
 def main():
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "entry.png")
-    size = write_png(build(), path)
-    print(f"wrote {path} ({size} bytes, {W}x{H})")
+    data = encode_png(build_image())
+    with open(path, "wb") as fh:
+        fh.write(data)
+    width, height = struct.unpack(">II", data[16:24])
+    print(f"Wrote {path}: {width}x{height}, {len(data)} bytes")
 
 
 if __name__ == "__main__":
